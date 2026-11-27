@@ -1066,7 +1066,7 @@ def behavior_summary_current_occupancy(
     target_x: float = config.TARGET_X,
     target_y: float = config.TARGET_Y,
     radius: float = config.SUCCESS_RADIUS,
-    zone_bounds: tuple = (12.0, 20.0),
+    zone_bounds: tuple = (10.0, 20.0),
     display_labels: dict = None,
     palette_override: dict = None,
     condition_order=None,
@@ -2181,3 +2181,146 @@ def run_odour_pi_comparison(
         plot_pseudogroup_vs_real_odour(comparison_df, condition_label=group_cond)
 
     return comparison_df
+
+def summarize_speed_by_condition(
+    df,
+    speed_col="Speed",
+    condition_col="Condition",
+    individual_col="Individual",
+    genotype_col="Genotype",
+    concentration_col="Concentration",
+    collective_col="Collective",
+    starvation_col="Starvation",
+    min_speed=0.5,
+    max_speed=2.0,
+    inclusive="neither",      # 'neither' matches clean_dataframe(); use 'both' for >= / <=
+    display_labels=None,      # optional {condition: short_label}
+    condition_order=None,     # optional explicit order
+    decimals=3,
+    save_csv=None             # optional path
+):
+    """
+    Tabulates speed statistics per condition after thresholding out tracking
+    errors (too fast) and non-moving individuals (too slow).
+
+    Two levels of statistics are reported:
+      * Frame-level  : every retained frame is one observation (describes the
+                       distribution of speeds; spread metrics are meaningful here).
+      * Individual-level : speed is first averaged within each individual, then
+                       summarised across individuals (the appropriate unit for
+                       SEM / CI, since frames within an individual are not independent).
+
+    Frame-level columns:
+        N_frames, Pct_frames_kept, Mean, SD, Median, Q1, Q3, IQR, MAD, Min, Max, CV_pct
+    Individual-level columns:
+        N_individuals, Ind_Mean, Ind_SD, Ind_SEM, Ind_CI95_low, Ind_CI95_high
+
+    Returns
+    -------
+    pd.DataFrame indexed by condition (ordered hierarchically if metadata
+    columns are present: Concentration -> Genotype -> Collective -> Starvation).
+    """
+    from scipy import stats
+
+    df = df.copy()
+    total_frames = df.groupby(condition_col)[speed_col].apply(lambda s: s.notna().sum())
+
+    # ---- 1. Threshold --------------------------------------------------------
+    df = df[df[speed_col].notna()]
+    df = df[df[speed_col].between(min_speed, max_speed, inclusive=inclusive)]
+    if df.empty:
+        raise ValueError("No rows left after speed thresholding.")
+
+    # ---- 2. Frame-level statistics ------------------------------------------
+    def frame_stats(s):
+        q1, med, q3 = s.quantile([0.25, 0.5, 0.75])
+        mean = s.mean()
+        return pd.Series({
+            "N_frames": len(s),
+            "Mean": mean,
+            "SD": s.std(ddof=1),
+            "Median": med,
+            "Q1": q1,
+            "Q3": q3,
+            "IQR": q3 - q1,
+            "MAD": (s - med).abs().median(),   # median absolute deviation
+            "Min": s.min(),
+            "Max": s.max(),
+            "CV_pct": 100 * s.std(ddof=1) / mean if mean != 0 else np.nan,
+        })
+
+    frame_df = df.groupby(condition_col)[speed_col].apply(frame_stats).unstack()
+    frame_df["N_frames"] = frame_df["N_frames"].astype(int)
+    frame_df.insert(
+        1, "Pct_frames_kept",
+        100 * frame_df["N_frames"] / total_frames.reindex(frame_df.index)
+    )
+
+    # ---- 3. Individual-level statistics -------------------------------------
+    ind_means = (
+        df.groupby([condition_col, individual_col])[speed_col]
+        .mean()
+        .reset_index()
+    )
+
+    def ind_stats(s):
+        n = len(s)
+        mean = s.mean()
+        sd = s.std(ddof=1) if n > 1 else np.nan
+        sem = sd / np.sqrt(n) if n > 1 else np.nan
+        if n > 1:
+            tcrit = stats.t.ppf(0.975, df=n - 1)
+            lo, hi = mean - tcrit * sem, mean + tcrit * sem
+        else:
+            lo = hi = np.nan
+        return pd.Series({
+            "N_individuals": n,
+            "Ind_Mean": mean,
+            "Ind_SD": sd,
+            "Ind_SEM": sem,
+            "Ind_CI95_low": lo,
+            "Ind_CI95_high": hi,
+        })
+
+    ind_df = ind_means.groupby(condition_col)["Speed" if speed_col == "Speed" else speed_col] \
+                      .apply(ind_stats).unstack()
+    ind_df["N_individuals"] = ind_df["N_individuals"].astype(int)
+
+    table = frame_df.join(ind_df)
+
+    # ---- 4. Ordering (Concentration -> Genotype -> Collective -> Starvation) -
+    meta_cols = [concentration_col, genotype_col, collective_col, starvation_col]
+    if condition_order is not None:
+        order = [c for c in condition_order if c in table.index]
+    elif all(c in df.columns for c in meta_cols):
+        info = df[[condition_col] + meta_cols].drop_duplicates()
+        conc_rank = {c: i for i, c in enumerate(sorted(info[concentration_col].unique()))}
+        geno_rank = {g: i for i, g in enumerate(sorted(info[genotype_col].unique()))}
+        coll_rank = {"Single": 0, "Group": 1}
+        starv_rank = {"Fed": 0, "5h": 1}
+        info["_key"] = info.apply(lambda r: (
+            conc_rank[r[concentration_col]],
+            geno_rank[r[genotype_col]],
+            coll_rank.get(r[collective_col], 99),
+            starv_rank.get(r[starvation_col], 99),
+        ), axis=1)
+        order = info.sort_values("_key")[condition_col].tolist()
+        order = [c for c in order if c in table.index]
+    else:
+        order = sorted(table.index)
+
+    table = table.loc[order]
+
+    # ---- 5. Labels, rounding, export ----------------------------------------
+    if display_labels is not None:
+        table.index = [display_labels.get(c, c) for c in table.index]
+    table.index.name = "Condition"
+
+    table = table.round(decimals)
+    table["Pct_frames_kept"] = table["Pct_frames_kept"].round(1)
+    table["CV_pct"] = table["CV_pct"].round(1)
+
+    if save_csv:
+        table.to_csv(save_csv)
+
+    return table
