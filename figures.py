@@ -1060,140 +1060,220 @@ def behavior_summary_directional(
 # 12. Behaviour summary — current occupancy variant
 # ---------------------------------------------------------------------------
  
-def behavior_summary_current_occupancy(
+import matplotlib.colors as mcolors
+
+def _tint(color, amount):
+    """Mix `color` toward white. amount=0 -> original, 1 -> white."""
+    rgb = np.array(mcolors.to_rgb(color))
+    return tuple(rgb + (1 - rgb) * amount)
+
+def resolve_style(condition, palette_override=None, style=None):
+    """
+    Priority: palette_override[condition] > style (old behaviour) > neutral default.
+    Linestyle/hatch are inferred from the condition name: a '5h' token means starved
+    (dashed, hatched). An override value may be a hex string, or a dict
+    {"color": ..., "linestyle": ..., "hatch": ...} to override the inferred cues too.
+    """
+    starved = "5h" in str(condition).split()
+    auto = {"linestyle": "--" if starved else "-",
+            "hatch":     "//" if starved else ""}
+
+    if palette_override is not None and condition in palette_override:
+        v = palette_override[condition]
+        return {**auto, "color": v} if isinstance(v, str) else {**auto, **v}
+
+    if style is not None:
+        s = style if "color" in style else style[condition]
+        return {**auto, **s}
+
+    print(f"[style] '{condition}' not in palette_override; using default colour.")
+    return {**auto, "color": "#1a6e8e"}
+
+def behavior_summary_directional_occupancy(
     df: pd.DataFrame,
-    bin_size: int = 100,
-    target_x: float = config.TARGET_X,
-    target_y: float = config.TARGET_Y,
-    radius: float = config.SUCCESS_RADIUS,
-    zone_bounds: tuple = (10.0, 20.0),
-    display_labels: dict = None,
-    palette_override: dict = None,
-    condition_order=None,
-    save_path: str = None,   # e.g. "figures/fig1.pdf"
+    condition: str,
+    targets: dict      = None,
+    radius: float      = config.SUCCESS_RADIUS,
+    bin_size: int      = 100,
+    zone_width: float  = 10.0,
+    style: dict            = None,
+    palette_override: dict = None,   # {condition: "#hex"} or {condition: {...}}
+    save_path: str         = None,
 ):
     """
-    Three-panel behavioural summary:
+    Three-panel behavioural summary for one condition, combining the
+    directional null comparison with current occupancy:
 
-        Panel A — Preference index over time (± SEM across trials, pointplot
-                  at every bin_size-th frame).
-        Panel B — Current occupancy: proportion of individuals inside the
-                  success radius, plotted as a pointplot at every bin_size-th
-                  frame (± SEM across trials), enabling direct statistical
-                  comparison across conditions at each sampled timepoint.
-        Panel C — Post-first-entry dwell time (box + strip).
+        Panel A: Current occupancy (± SEM across frames)
+        Panel B: Preference index toward each target over time (± SEM)
+        Panel C: Post-first-entry dwell time per target (box + strip)
 
-    All conditions in df are plotted together, coloured by the standard
-    palette from config.build_palette().
+    Styling
+    -------
+    `style` controls how the TRUE target is drawn, using the shared
+    colour language:
+        color     -> line / box colour
+        linestyle -> "-" for Fed, "--" for 5h
+        hatch     -> "" for Fed, "//" for 5h (box edges in panel C)
 
-    Parameters
-    ----------
-    bin_size : int
-        Frame bin width used for both preference index and occupancy sampling.
-    display_labels : dict or None
-        Optional {condition_name: short_label} for axis tick labels.
+    Null-edge targets are drawn as progressively lighter tints of the same
+    colour, with dotted / dash-dot lines. Dashed is reserved for starvation
+    in the colour language, so nulls never use it.
+
+    `style` may be a single style dict, or a dict keyed by condition name
+    (e.g. the fig4a dict), in which case `condition` is looked up in it.
+    If None, a neutral default (solid teal) is used.
 
     Returns
     -------
     occupancy_df, pref_df, dwell_df
     """
     _apply_style()
-    colors, order = config.build_palette(df)
-    
-    if condition_order is not None:
-        observed = list(df[config.COL_CONDITION].unique())
 
-        order = (
-            [c for c in condition_order if c in observed] +
-            [c for c in observed if c not in condition_order]
-        )
+    if targets is None:
+        targets = metrics.DIRECTIONAL_TARGETS
 
-    if palette_override is not None:
-        colors = {
-            cond: palette_override.get(cond, colors.get(cond))
-            for cond in order
-        }
+    # --- Resolve style ---
+    s0         = resolve_style(condition, palette_override, style)
+    base_color = s0["color"]
+    base_ls    = s0["linestyle"]
+    base_hatch = s0["hatch"]
 
-    occupancy_df = metrics.current_occupancy(
-        df,
-        target_x=target_x, target_y=target_y,
+    # --- Compute all three metrics ---
+    occupancy_df = metrics.current_occupancy_directional(
+        df, condition=condition, targets=targets,
         radius=radius, bin_size=bin_size,
     )
-    pref_df  = metrics.preference_index(
-        df, bin_size=bin_size, zone_bounds=zone_bounds,
+    pref_df = metrics.preference_index_directional(
+        df, condition=condition, targets=targets,
+        bin_size=bin_size, zone_width=zone_width,
     )
-    dwell_df = metrics.dwell_time(
-        df, target_x=target_x, target_y=target_y, radius=radius,
+    dwell_df = metrics.dwell_time_directional(
+        df, condition=condition, targets=targets, radius=radius,
     )
 
-    def _label(cond):
-        return display_labels[cond] if display_labels and cond in display_labels else cond
+    # --- Shared style map ---
+    null_labels  = [l for l in targets if l != "Target (odour)"]
+    target_order = ["Target (odour)"] + null_labels
 
-    label_order = [_label(c) for c in order]
+    null_linestyles = [":", "-.", (0, (3, 1, 1, 1))]   # never "--"
+    tints = np.linspace(0.35, 0.70, max(len(null_labels), 1))
 
-    for frame in (occupancy_df, pref_df, dwell_df):
-        frame["PlotLabel"] = frame[config.COL_CONDITION].map(_label)
-
-    # Sample occupancy at every 100th frame to match preference index cadence
-    sampled_occupancy_df = occupancy_df[occupancy_df["FrameBin"] % 100 == 0].copy()
+    style_map = {
+        "Target (odour)": {
+            "color":     base_color,
+            "linestyle": base_ls,
+            "linewidth": 2.5,
+            "zorder":    3,
+            "hatch":     base_hatch,
+        },
+    }
+    for i, label in enumerate(null_labels):
+        style_map[label] = {
+            "color":     _tint(base_color, tints[i]),
+            "linestyle": null_linestyles[i % len(null_linestyles)],
+            "linewidth": 1.5,
+            "zorder":    2,
+            "hatch":     "",
+        }
 
     fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+    fig.suptitle(condition, fontsize=13, y=1.01)
 
-    # --- Panel A: Preference index ---
-    sns.pointplot(
-        data=pref_df,
-        x="FrameBin",
-        y="PreferenceIndex",
-        hue="PlotLabel",
-        hue_order=label_order,
-        palette=colors,
-        errorbar="se",
-        dodge=True,
-        ax=axes[0],
-    )
-    axes[0].axhline(0, linestyle="--", color="black", linewidth=1)
-    axes[0].set_ylim(-0.6, 1)
-    axes[0].set_title("Preference Index Over Time")
-    axes[0].set_ylabel("Preference Index (Z1 − Z3)")
-    axes[0].set_xlabel("Frame Bin")
-    axes[0].legend(title="Condition", bbox_to_anchor=(1.05, 1))
+    # --- Panel A: Current occupancy ---
+    ax = axes[0]
+    for label in target_order:
+        sub = occupancy_df[occupancy_df["Target"] == label].sort_values("FrameBin")
+        s   = style_map[label]
+        ax.plot(
+            sub["FrameBin"], sub["MeanOccupancy"],
+            label=label, color=s["color"],
+            linestyle=s["linestyle"], linewidth=s["linewidth"],
+            zorder=s["zorder"],
+        )
+        ax.fill_between(
+            sub["FrameBin"],
+            sub["MeanOccupancy"] - sub["SEM"],
+            sub["MeanOccupancy"] + sub["SEM"],
+            color=s["color"], alpha=0.15, zorder=s["zorder"] - 1,
+        )
+    ax.set_ylim(0, 1)
+    ax.set_title("Current Occupancy")
+    ax.set_xlabel("Frame")
+    ax.set_ylabel(f"Proportion inside radius {radius} cm (± SEM)")
+    ax.legend(title="Target", frameon=True, fontsize=9)
 
-    # --- Panel B: Current occupancy (pointplot, trial-averaged ± SEM) ---
-    sns.pointplot(
-        data=occupancy_df,
-        x="FrameBin",
-        y="Occupancy",           # renamed from MeanOccupancy
-        hue="PlotLabel",
-        hue_order=label_order,
-        palette=colors,
-        errorbar="se",
-        dodge=True,
-        ax=axes[1],
+    # --- Panel B: Preference index ---
+    ax = axes[1]
+    pref_agg = (
+        pref_df.groupby(["Target", "FrameBin"])["PreferenceIndex"]
+        .agg(Mean="mean", SEM=lambda x: x.sem())
+        .reset_index()
     )
-    axes[1].set_ylim(0, 1)
-    axes[1].set_title("Current Occupancy")
-    axes[1].set_xlabel("Frame Bin")
-    axes[1].set_ylabel(f"Proportion inside radius {radius} cm (± SEM)")
-    axes[1].legend(title="Condition", bbox_to_anchor=(1.02, 1), loc="upper left", fontsize=9)
+    for label in target_order:
+        sub = pref_agg[pref_agg["Target"] == label].sort_values("FrameBin")
+        s   = style_map[label]
+        ax.plot(
+            sub["FrameBin"], sub["Mean"],
+            label=label, color=s["color"],
+            linestyle=s["linestyle"], linewidth=s["linewidth"],
+            zorder=s["zorder"],
+        )
+        ax.fill_between(
+            sub["FrameBin"],
+            sub["Mean"] - sub["SEM"],
+            sub["Mean"] + sub["SEM"],
+            color=s["color"], alpha=0.15, zorder=s["zorder"] - 1,
+        )
+    # thin solid grey: a dashed zero line would read as "starved"
+    ax.axhline(0, linestyle="-", color="grey", linewidth=0.8, zorder=1)
+    ax.set_title("Preference Index Over Time")
+    ax.set_xlabel("Frame Bin")
+    ax.set_ylabel("Preference Index (near − far)")
+    ax.legend(title="Target", frameon=True, fontsize=9)
 
     # --- Panel C: Dwell time ---
     ax = axes[2]
-    if not dwell_df.empty:
-        sns.boxplot(
-            data=dwell_df, x="PlotLabel", y="DwellTime",
-            order=label_order, palette=colors,
-            showfliers=False, ax=ax,
-        )
-        sns.stripplot(
-            data=dwell_df, x="PlotLabel", y="DwellTime",
-            order=label_order, palette=colors,
-            jitter=True, size=5, alpha=0.7,
-            edgecolor="black", linewidth=0.5, ax=ax,
-        )
-    ax.set_title("Post-Success Dwell Time")
+    box_palette = {label: style_map[label]["color"] for label in target_order}
+
+    sns.boxplot(
+        data=dwell_df,
+        x="Target", y="DwellTime",
+        order=target_order,
+        hue="Target", hue_order=target_order, legend=False,
+        palette=box_palette,
+        showfliers=False,
+        ax=ax,
+    )
+    sns.stripplot(
+        data=dwell_df,
+        x="Target", y="DwellTime",
+        order=target_order,
+        hue="Target", hue_order=target_order, legend=False,
+        palette=box_palette,
+        jitter=True, size=4, alpha=0.6,
+        edgecolor="black", linewidth=0.4,
+        ax=ax,
+    )
+
+    # Boxplot patches are drawn in target_order. Style the true target's box
+    # with the starvation cues; fade the nulls.
+    box_patches = ax.patches[:len(target_order)]
+    for label, patch in zip(target_order, box_patches):
+        s = style_map[label]
+        if label == "Target (odour)":
+            patch.set_edgecolor(s["color"])
+            patch.set_linestyle(s["linestyle"])
+            patch.set_linewidth(1.8)
+            if s["hatch"]:
+                patch.set_hatch(s["hatch"])
+        else:
+            patch.set_alpha(0.45)
+
+    ax.set_title("Post-Entry Dwell Time")
+    ax.set_xlabel("Target")
     ax.set_ylabel("Frames inside after first entry")
-    ax.set_xlabel("Condition")
-    ax.tick_params(axis="x", rotation=45)
+    ax.tick_params(axis="x", rotation=20)
 
     plt.tight_layout()
     if save_path is not None:
