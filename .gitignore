@@ -4,3 +4,5 @@ __pycache__/
 .ipynb_checkpoints/
 analysis_current.ipynb
 figures/
+images/
+speed/

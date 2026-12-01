@@ -139,8 +139,11 @@ def test_preference_index(
     print_results: bool = True,
 ) -> pd.DataFrame:
     """
-    Pairwise Welch's t-test on per-trial mean Preference Index at each
+    Pairwise Mann-Whitney U test on per-trial mean Preference Index at each
     frame bin. BH-FDR correction applied across bins within each pair.
+
+    Exact p-values are used automatically when sample sizes are small and
+    there are no ties; otherwise the asymptotic approximation is used.
 
     Parameters
     ----------
@@ -156,9 +159,9 @@ def test_preference_index(
     Returns
     -------
     pd.DataFrame with columns:
-        [Condition_A, Condition_B, FrameBin,
-         Mean_A, Mean_B, Mean_Diff,
-         t_stat, p_raw, p_corrected, Significant, Stars]
+        [Condition_A, Condition_B, FrameBin, N_A, N_B,
+         Median_A, Median_B, Median_Diff,
+         U_stat, Rank_Biserial, p_raw, p_corrected, Significant, Stars]
     """
     trial_df   = _pi_trial_means(pref_df, condition_col, individual_col, trial_col)
     conditions = _get_conditions(trial_df, condition_col)
@@ -176,31 +179,47 @@ def test_preference_index(
             vals_a = bin_df.loc[bin_df[condition_col] == cond_a, "PreferenceIndex"].dropna().values
             vals_b = bin_df.loc[bin_df[condition_col] == cond_b, "PreferenceIndex"].dropna().values
 
-            if len(vals_a) < 2 or len(vals_b) < 2:
-                raw_pvals.append(np.nan)
-                pair_rows.append({
-                    "Condition_A": cond_a,
-                    "Condition_B": cond_b,
-                    "FrameBin":    fb,
-                    "Mean_A":      np.nanmean(vals_a) if len(vals_a) else np.nan,
-                    "Mean_B":      np.nanmean(vals_b) if len(vals_b) else np.nan,
-                    "Mean_Diff":   np.nan,
-                    "t_stat":      np.nan,
-                    "p_raw":       np.nan,
-                })
-                continue
-
-            t_stat, p_raw = scipy_stats.ttest_ind(vals_a, vals_b, equal_var=False)
-            raw_pvals.append(p_raw)
-            pair_rows.append({
+            base = {
                 "Condition_A": cond_a,
                 "Condition_B": cond_b,
                 "FrameBin":    fb,
-                "Mean_A":      np.mean(vals_a),
-                "Mean_B":      np.mean(vals_b),
-                "Mean_Diff":   np.mean(vals_a) - np.mean(vals_b),
-                "t_stat":      t_stat,
-                "p_raw":       p_raw,
+                "N_A":         len(vals_a),
+                "N_B":         len(vals_b),
+                "Median_A":    np.median(vals_a) if len(vals_a) else np.nan,
+                "Median_B":    np.median(vals_b) if len(vals_b) else np.nan,
+            }
+
+            # Mann-Whitney needs at least 2 observations per group here
+            # (mirrors the original guard; with n=1 the test is meaningless)
+            if len(vals_a) < 2 or len(vals_b) < 2:
+                raw_pvals.append(np.nan)
+                pair_rows.append({
+                    **base,
+                    "Median_Diff":   np.nan,
+                    "U_stat":        np.nan,
+                    "Rank_Biserial": np.nan,
+                    "p_raw":         np.nan,
+                })
+                continue
+
+            # method="auto": exact for small n without ties, asymptotic otherwise
+            u_stat, p_raw = scipy_stats.mannwhitneyu(
+                vals_a, vals_b,
+                alternative="two-sided",
+                method="auto",
+            )
+
+            # Rank-biserial correlation: effect size in [-1, 1].
+            # Positive => values in A tend to exceed values in B.
+            rank_biserial = 2 * u_stat / (len(vals_a) * len(vals_b)) - 1
+
+            raw_pvals.append(p_raw)
+            pair_rows.append({
+                **base,
+                "Median_Diff":   base["Median_A"] - base["Median_B"],
+                "U_stat":        u_stat,
+                "Rank_Biserial": rank_biserial,
+                "p_raw":         p_raw,
             })
 
         corrected = _bh_correct(raw_pvals)
@@ -214,25 +233,28 @@ def test_preference_index(
     result_df = pd.DataFrame(rows)
 
     # Round for readability
-    for col in ("Mean_A", "Mean_B", "Mean_Diff", "t_stat", "p_raw", "p_corrected"):
+    for col in ("Median_A", "Median_B", "Median_Diff",
+                "U_stat", "Rank_Biserial", "p_raw", "p_corrected"):
         result_df[col] = result_df[col].round(4)
 
     if print_results:
-        _print_header("PREFERENCE INDEX — Welch t-test, BH-FDR corrected (across bins per pair)")
+        _print_header("PREFERENCE INDEX — Mann-Whitney U, BH-FDR corrected (across bins per pair)")
         for cond_a, cond_b in pairs:
             sub = result_df[
                 (result_df["Condition_A"] == cond_a) &
                 (result_df["Condition_B"] == cond_b)
             ]
             print(f"\n  {cond_a}  vs  {cond_b}")
-            print(f"  {'FrameBin':>10}  {'Mean_A':>8}  {'Mean_B':>8}  "
-                  f"{'Diff':>8}  {'t':>7}  {'p_raw':>8}  {'p_adj':>8}  {'Sig':>5}")
-            print("  " + "-" * 68)
+            print(f"  {'FrameBin':>10}  {'nA':>3}  {'nB':>3}  {'Med_A':>8}  {'Med_B':>8}  "
+                  f"{'Diff':>8}  {'U':>7}  {'r_rb':>6}  {'p_raw':>8}  {'p_adj':>8}  {'Sig':>5}")
+            print("  " + "-" * 92)
             for _, row in sub.iterrows():
                 print(
                     f"  {int(row['FrameBin']):>10}  "
-                    f"{row['Mean_A']:>8.4f}  {row['Mean_B']:>8.4f}  "
-                    f"{row['Mean_Diff']:>8.4f}  {row['t_stat']:>7.3f}  "
+                    f"{int(row['N_A']):>3}  {int(row['N_B']):>3}  "
+                    f"{row['Median_A']:>8.4f}  {row['Median_B']:>8.4f}  "
+                    f"{row['Median_Diff']:>8.4f}  {row['U_stat']:>7.2f}  "
+                    f"{row['Rank_Biserial']:>6.2f}  "
                     f"{row['p_raw']:>8.4f}  {row['p_corrected']:>8.4f}  "
                     f"{row['Stars']:>5}"
                 )
@@ -252,16 +274,18 @@ def test_current_occupancy(
     print_results: bool = True,
 ) -> pd.DataFrame:
     """
-    Pairwise Welch's t-test on per-individual current occupancy at each
+    Pairwise Mann-Whitney U test on per-individual current occupancy at each
     frame bin. BH-FDR correction applied across bins within each pair.
+
+    Exact p-values are used automatically when sample sizes are small and
+    there are no ties; otherwise the asymptotic approximation is used.
 
     Parameters
     ----------
     occupancy_df : pd.DataFrame
         Output of metrics.current_occupancy(). Must contain columns:
         [Condition, Individual, FrameBin, Occupancy].
-        Each row is one individual's occupancy proportion for one bin,
-        so each individual contributes one independent observation per bin.
+        Each row is one individual's occupancy proportion for one bin.
     alpha : float
         Significance threshold after FDR correction. Default 0.05.
     print_results : bool
@@ -270,9 +294,9 @@ def test_current_occupancy(
     Returns
     -------
     pd.DataFrame with columns:
-        [Condition_A, Condition_B, FrameBin,
-         Mean_A, Mean_B, Mean_Diff,
-         t_stat, p_raw, p_corrected, Significant, Stars]
+        [Condition_A, Condition_B, FrameBin, N_A, N_B,
+         Median_A, Median_B, Median_Diff,
+         U_stat, Rank_Biserial, p_raw, p_corrected, Significant, Stars]
     """
     conditions = _get_conditions(occupancy_df, condition_col)
     pairs      = list(combinations(conditions, 2))
@@ -289,31 +313,43 @@ def test_current_occupancy(
             vals_a = bin_df.loc[bin_df[condition_col] == cond_a, "Occupancy"].dropna().values
             vals_b = bin_df.loc[bin_df[condition_col] == cond_b, "Occupancy"].dropna().values
 
-            if len(vals_a) < 2 or len(vals_b) < 2:
-                raw_pvals.append(np.nan)
-                pair_rows.append({
-                    "Condition_A": cond_a,
-                    "Condition_B": cond_b,
-                    "FrameBin":    fb,
-                    "Mean_A":      np.nanmean(vals_a) if len(vals_a) else np.nan,
-                    "Mean_B":      np.nanmean(vals_b) if len(vals_b) else np.nan,
-                    "Mean_Diff":   np.nan,
-                    "t_stat":      np.nan,
-                    "p_raw":       np.nan,
-                })
-                continue
-
-            t_stat, p_raw = scipy_stats.ttest_ind(vals_a, vals_b, equal_var=False)
-            raw_pvals.append(p_raw)
-            pair_rows.append({
+            base = {
                 "Condition_A": cond_a,
                 "Condition_B": cond_b,
                 "FrameBin":    fb,
-                "Mean_A":      np.mean(vals_a),
-                "Mean_B":      np.mean(vals_b),
-                "Mean_Diff":   np.mean(vals_a) - np.mean(vals_b),
-                "t_stat":      t_stat,
-                "p_raw":       p_raw,
+                "N_A":         len(vals_a),
+                "N_B":         len(vals_b),
+                "Median_A":    np.median(vals_a) if len(vals_a) else np.nan,
+                "Median_B":    np.median(vals_b) if len(vals_b) else np.nan,
+            }
+
+            if len(vals_a) < 2 or len(vals_b) < 2:
+                raw_pvals.append(np.nan)
+                pair_rows.append({
+                    **base,
+                    "Median_Diff":   np.nan,
+                    "U_stat":        np.nan,
+                    "Rank_Biserial": np.nan,
+                    "p_raw":         np.nan,
+                })
+                continue
+
+            u_stat, p_raw = scipy_stats.mannwhitneyu(
+                vals_a, vals_b,
+                alternative="two-sided",
+                method="auto",
+            )
+
+            # Rank-biserial: positive => values in A tend to exceed values in B
+            rank_biserial = 2 * u_stat / (len(vals_a) * len(vals_b)) - 1
+
+            raw_pvals.append(p_raw)
+            pair_rows.append({
+                **base,
+                "Median_Diff":   base["Median_A"] - base["Median_B"],
+                "U_stat":        u_stat,
+                "Rank_Biserial": rank_biserial,
+                "p_raw":         p_raw,
             })
 
         corrected = _bh_correct(raw_pvals)
@@ -326,25 +362,28 @@ def test_current_occupancy(
 
     result_df = pd.DataFrame(rows)
 
-    for col in ("Mean_A", "Mean_B", "Mean_Diff", "t_stat", "p_raw", "p_corrected"):
+    for col in ("Median_A", "Median_B", "Median_Diff",
+                "U_stat", "Rank_Biserial", "p_raw", "p_corrected"):
         result_df[col] = result_df[col].round(4)
 
     if print_results:
-        _print_header("CURRENT OCCUPANCY — Welch t-test, BH-FDR corrected (across bins per pair)")
+        _print_header("CURRENT OCCUPANCY — Mann-Whitney U, BH-FDR corrected (across bins per pair)")
         for cond_a, cond_b in pairs:
             sub = result_df[
                 (result_df["Condition_A"] == cond_a) &
                 (result_df["Condition_B"] == cond_b)
             ]
             print(f"\n  {cond_a}  vs  {cond_b}")
-            print(f"  {'FrameBin':>10}  {'Mean_A':>8}  {'Mean_B':>8}  "
-                  f"{'Diff':>8}  {'t':>7}  {'p_raw':>8}  {'p_adj':>8}  {'Sig':>5}")
-            print("  " + "-" * 68)
+            print(f"  {'FrameBin':>10}  {'nA':>3}  {'nB':>3}  {'Med_A':>8}  {'Med_B':>8}  "
+                  f"{'Diff':>8}  {'U':>7}  {'r_rb':>6}  {'p_raw':>8}  {'p_adj':>8}  {'Sig':>5}")
+            print("  " + "-" * 92)
             for _, row in sub.iterrows():
                 print(
                     f"  {int(row['FrameBin']):>10}  "
-                    f"{row['Mean_A']:>8.4f}  {row['Mean_B']:>8.4f}  "
-                    f"{row['Mean_Diff']:>8.4f}  {row['t_stat']:>7.3f}  "
+                    f"{int(row['N_A']):>3}  {int(row['N_B']):>3}  "
+                    f"{row['Median_A']:>8.4f}  {row['Median_B']:>8.4f}  "
+                    f"{row['Median_Diff']:>8.4f}  {row['U_stat']:>7.2f}  "
+                    f"{row['Rank_Biserial']:>6.2f}  "
                     f"{row['p_raw']:>8.4f}  {row['p_corrected']:>8.4f}  "
                     f"{row['Stars']:>5}"
                 )
@@ -439,7 +478,7 @@ def test_dwell_time(
             result_df[col] = result_df[col].round(4)
 
     if print_results:
-        _print_header("DWELL TIME — Mann-Whitney U, BH-FDR corrected (across pairs)")
+        _print_header("DWELL TIME - Mann-Whitney U, BH-FDR corrected (across pairs)")
         print(f"\n  {'Condition A':<35}  {'Condition B':<35}  "
               f"{'N_A':>4}  {'N_B':>4}  "
               f"{'Median_A':>9}  {'Median_B':>9}  {'Diff':>9}  "
@@ -517,3 +556,133 @@ def test_summary(
         "current_occupancy": co_results,
         "dwell_time":        dw_results,
     }
+
+from pathlib import Path
+
+def test_summary_to_csv(
+    pref_df: pd.DataFrame,
+    occupancy_df: pd.DataFrame,
+    dwell_df: pd.DataFrame,
+    condition_col: str   = config.COL_CONDITION,
+    individual_col: str  = config.COL_INDIVIDUAL,
+    trial_col: str       = config.COL_TRIAL,
+    alpha: float         = 0.05,
+    output_csv: str | Path | None = None,
+) -> dict:
+    """
+    Run all three tests and return results as a dict of DataFrames.
+    Optionally write them to a single CSV, stacked sequentially.
+
+    Parameters
+    ----------
+    pref_df, occupancy_df, dwell_df
+        Outputs of the corresponding metrics functions.
+    alpha : float
+        Significance threshold after FDR correction.
+    output_csv : str or Path, optional
+        If given, write all three result tables to this one CSV file.
+        Each block is preceded by a title row and followed by a blank row.
+
+    Returns
+    -------
+    dict with keys: 'preference_index', 'current_occupancy', 'dwell_time'
+
+    Example
+    -------
+    >>> results = stats.test_summary(pref_df, occupancy_df, dwell_df,
+    ...                              output_csv="results/all_stats.csv")
+    """
+    pi_results = test_preference_index(
+        pref_df,
+        condition_col=condition_col,
+        individual_col=individual_col,
+        trial_col=trial_col,
+        alpha=alpha,
+    )
+    co_results = test_current_occupancy(
+        occupancy_df,
+        condition_col=condition_col,
+        individual_col=individual_col,
+        alpha=alpha,
+    )
+    dw_results = test_dwell_time(
+        dwell_df,
+        condition_col=condition_col,
+        individual_col=individual_col,
+        alpha=alpha,
+    )
+
+    results = {
+        "preference_index":  pi_results,
+        "current_occupancy": co_results,
+        "dwell_time":        dw_results,
+    }
+
+    if output_csv is not None:
+        titles = {
+            "preference_index":  "PREFERENCE INDEX (Mann-Whitney U, BH-FDR)",
+            "current_occupancy": "CURRENT OCCUPANCY (Mann-Whitney U, BH-FDR)",
+            "dwell_time":        "DWELL TIME",
+        }
+        output_csv = Path(output_csv)
+        output_csv.parent.mkdir(parents=True, exist_ok=True)
+
+        # utf-8-sig so Excel reads the file correctly; "\n" endings throughout
+        with open(output_csv, "w", newline="", encoding="utf-8-sig") as f:
+            for key, df_res in results.items():
+                f.write(f"# {titles[key]}\n")
+                f.write(df_res.to_csv(index=False, lineterminator="\n"))
+                f.write("\n")
+
+    return results
+
+import numpy as np
+import pandas as pd
+
+
+def speed_summary_simple(
+    df,
+    bin_size=100,
+    speed_col="Speed",
+    frame_col="Frame",
+    condition_col="Condition",
+    individual_col="Individual",
+    min_speed=0.5,
+    max_speed=2.0,
+    decimals=3,
+    output_csv=None
+):
+    """
+    Per condition: mean +/- SEM of speed in each `bin_size`-frame bin, plus an
+    overall mean +/- SEM. Speeds outside (min_speed, max_speed) are discarded.
+
+    SEM is calculated across individuals (each individual's mean speed is
+    taken first, within each bin and overall).
+
+    Returns a DataFrame (rows = conditions, columns = frame bins + Overall)
+    and writes it to `output_csv` if given.
+    """
+    df = df[df[speed_col].between(min_speed, max_speed, inclusive="neither")].copy()
+    df["Bin"] = (df[frame_col] // bin_size) * bin_size
+
+    def mean_sem(s):
+        n = len(s)
+        sem = s.std(ddof=1) / np.sqrt(n) if n > 1 else np.nan
+        return f"{s.mean():.{decimals}f} +/- {sem:.{decimals}f}"
+
+    # Per-individual means (per bin, and overall)
+    ind_bin = df.groupby([condition_col, "Bin", individual_col])[speed_col].mean().reset_index()
+    ind_all = df.groupby([condition_col, individual_col])[speed_col].mean().reset_index()
+
+    # Mean +/- SEM across individuals
+    by_bin = ind_bin.groupby([condition_col, "Bin"])[speed_col].apply(mean_sem).unstack("Bin")
+    by_bin.columns = [f"{b}-{b + bin_size - 1}" for b in by_bin.columns]
+    overall = ind_all.groupby(condition_col)[speed_col].apply(mean_sem).rename("Overall")
+
+    table = by_bin.join(overall)
+    table.index.name = "Condition"
+
+    if output_csv:
+        table.to_csv(output_csv, encoding="utf-8-sig")  # utf-8-sig so Excel shows ±
+
+    return table
